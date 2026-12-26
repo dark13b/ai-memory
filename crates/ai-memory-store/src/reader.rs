@@ -555,35 +555,108 @@ impl FtsSnippet {
         if !self.first_match {
             return row.get(column);
         }
-        // Borrow SQLite's highlighted body. Allow ten characters per token,
-        // including delimiters, with a quarter of the window for context.
+        // Borrow SQLite's highlighted body. Keep the same token budget as
+        // `snippet(..., self.tokens)` (with a quarter of the window for
+        // leading context) while capping characters at ten per token so a
+        // single oversized non-whitespace run stays bounded (#3225, #3258).
         let body = row.get_ref(column)?.as_str()?;
-        let budget = self.tokens * 10;
-        let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
-        let start = body[..first]
-            .char_indices()
-            .rev()
-            .nth(budget / 4 - 1)
-            .map_or(0, |(i, _)| i);
-        let tail = &body[start..];
-        let end = tail
-            .char_indices()
-            .nth(budget)
-            .map_or(tail.len(), |(i, _)| i);
-        let mut snippet = String::new();
-        if start > 0 {
-            snippet.push('…');
-        }
-        let window = tail[..end].trim_end_matches(FTS_HIGHLIGHT_START);
-        snippet.push_str(window);
-        if end < tail.len() {
-            if window.rfind(FTS_HIGHLIGHT_START) > window.rfind(FTS_HIGHLIGHT_END) {
-                snippet.push_str(FTS_HIGHLIGHT_END);
-            }
-            snippet.push('…');
-        }
-        Ok(snippet)
+        Ok(extract_first_match_excerpt(body, self.tokens))
     }
+}
+
+fn extract_first_match_excerpt(body: &str, tokens: usize) -> String {
+    let char_budget = tokens * 10;
+    if body.is_empty() || tokens == 0 || char_budget == 0 {
+        return String::new();
+    }
+    let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
+    let start = leading_excerpt_start(&body[..first], tokens / 4, char_budget / 4);
+    let tail = &body[start..];
+    let end = window_excerpt_end(tail, tokens, char_budget);
+    let mut snippet = String::new();
+    if body[..start].chars().any(|c| !c.is_whitespace()) {
+        snippet.push('…');
+    }
+    let window = tail[..end].trim_end().trim_end_matches(FTS_HIGHLIGHT_START);
+    snippet.push_str(window);
+    if window.rfind(FTS_HIGHLIGHT_START) > window.rfind(FTS_HIGHLIGHT_END) {
+        snippet.push_str(FTS_HIGHLIGHT_END);
+    }
+    if tail[end..]
+        .trim_start_matches(FTS_HIGHLIGHT_END)
+        .chars()
+        .any(|c| !c.is_whitespace())
+    {
+        snippet.push('…');
+    }
+    snippet
+}
+
+/// Walk backwards through the text before the first match, keeping at most
+/// `max_tokens` whitespace-delimited words and `max_chars` scalar values.
+fn leading_excerpt_start(before: &str, max_tokens: usize, max_chars: usize) -> usize {
+    if before.is_empty() || max_tokens == 0 || max_chars == 0 {
+        return before.len();
+    }
+    let mut chars_seen = 0usize;
+    let mut tokens_seen = 0usize;
+    let mut in_word = false;
+    let mut start = before.len();
+
+    for (idx, ch) in before.char_indices().rev() {
+        chars_seen += 1;
+        if chars_seen > max_chars {
+            break;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                in_word = false;
+                if tokens_seen == max_tokens {
+                    break;
+                }
+            }
+        } else {
+            if !in_word {
+                if tokens_seen == max_tokens {
+                    break;
+                }
+                tokens_seen += 1;
+                in_word = true;
+            }
+            start = idx;
+        }
+    }
+    start
+}
+
+/// Walk forward from the chosen window start, keeping at most `max_tokens`
+/// whitespace-delimited words and `max_chars` scalar values.
+fn window_excerpt_end(tail: &str, max_tokens: usize, max_chars: usize) -> usize {
+    if tail.is_empty() || max_tokens == 0 || max_chars == 0 {
+        return 0;
+    }
+    let mut chars_seen = 0usize;
+    let mut tokens_seen = 0usize;
+    let mut in_word = false;
+
+    for (idx, ch) in tail.char_indices() {
+        chars_seen += 1;
+        if chars_seen > max_chars {
+            return idx;
+        }
+        if ch.is_whitespace() {
+            if in_word {
+                in_word = false;
+                if tokens_seen == max_tokens {
+                    return idx;
+                }
+            }
+        } else if !in_word {
+            tokens_seen += 1;
+            in_word = true;
+        }
+    }
+    tail.len()
 }
 
 /// Remove internal FTS highlight delimiters without altering page text.
@@ -22278,5 +22351,64 @@ mod candidate_chars_tests {
         assert_eq!(prefixes.len(), 1);
         assert_eq!(prefixes.get(&pid).unwrap().chars().count(), 2_000);
         assert!(!prefixes.contains_key(&missing));
+    }
+
+    #[test]
+    fn first_match_excerpt_respects_token_budget_and_word_boundaries() {
+        // 40 short words before the match and 40 after: previously `tokens * 10`
+        // (240 chars) returned ~40 words instead of the 24-token budget of snippet().
+        let before: Vec<String> = (1..=40).map(|i| format!("w{i:02}")).collect();
+        let after: Vec<String> = (41..=80).map(|i| format!("w{i:02}")).collect();
+        let body = format!(
+            "{} {FTS_HIGHLIGHT_START}needle{FTS_HIGHLIGHT_END} {}",
+            before.join(" "),
+            after.join(" ")
+        );
+
+        let page_excerpt = extract_first_match_excerpt(&body, 24);
+        assert!(page_excerpt.starts_with("…w35 w36 w37 w38 w39 w40 "));
+        assert!(page_excerpt.ends_with(" w57…"));
+        let page_plain = plain_snippet(&page_excerpt);
+        let page_words: Vec<&str> = page_plain.trim_matches('…').split_whitespace().collect();
+        assert_eq!(
+            page_words.len(),
+            24,
+            "page excerpt must stay at 24 tokens: {page_plain}"
+        );
+        assert!(highlighted_snippet_html(&page_excerpt).contains("<mark>needle</mark>"));
+
+        let obs_excerpt = extract_first_match_excerpt(&body, OBSERVATION_SNIPPET_TOKENS);
+        assert!(obs_excerpt.starts_with("…w37 w38 w39 w40 "));
+        let obs_plain = plain_snippet(&obs_excerpt);
+        let obs_words: Vec<&str> = obs_plain.trim_matches('…').split_whitespace().collect();
+        assert_eq!(
+            obs_words.len(),
+            OBSERVATION_SNIPPET_TOKENS,
+            "observation excerpt must stay at {OBSERVATION_SNIPPET_TOKENS} tokens: {obs_plain}"
+        );
+    }
+
+    #[test]
+    fn first_match_excerpt_handles_whitespace_and_highlight_edges() {
+        // Leading/trailing whitespace alone must not add spurious ellipses.
+        let padded = format!("   {FTS_HIGHLIGHT_START}needle{FTS_HIGHLIGHT_END}   ");
+        let excerpt = extract_first_match_excerpt(&padded, 16);
+        assert_eq!(
+            excerpt,
+            format!("{FTS_HIGHLIGHT_START}needle{FTS_HIGHLIGHT_END}")
+        );
+
+        // Zero token budget must return empty without panicking.
+        assert_eq!(extract_first_match_excerpt(&padded, 0), "");
+
+        // Single-token budget keeps the matched word itself.
+        let one = extract_first_match_excerpt(
+            &format!("alpha beta {FTS_HIGHLIGHT_START}needle{FTS_HIGHLIGHT_END} gamma"),
+            1,
+        );
+        assert_eq!(
+            one,
+            format!("…{FTS_HIGHLIGHT_START}needle{FTS_HIGHLIGHT_END}…")
+        );
     }
 }

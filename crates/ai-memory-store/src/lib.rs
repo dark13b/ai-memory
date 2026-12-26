@@ -3051,6 +3051,38 @@ mod tests {
             .unwrap();
         assert_eq!(historical.len(), 1);
         bounded(&historical[0].0.snippet);
+
+        // Long queries on normal prose must keep the same 24-token budget as
+        // FTS5 `snippet()` instead of returning ~40 words under `tokens * 10` (#3258).
+        let prose_before: Vec<String> = (1..=40).map(|i| format!("w{i:02}")).collect();
+        let prose_after: Vec<String> = (41..=80).map(|i| format!("w{i:02}")).collect();
+        let prose = format!(
+            "{} needle {}",
+            prose_before.join(" "),
+            prose_after.join(" ")
+        );
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "prose.md", &prose))
+            .await
+            .unwrap();
+        let prose_hits = store
+            .reader
+            .search_pages(query.into(), 5, None)
+            .await
+            .unwrap();
+        let prose_hit = prose_hits
+            .iter()
+            .find(|hit| hit.path.as_str() == "prose.md")
+            .expect("prose page hit");
+        let prose_plain = plain_snippet(&prose_hit.snippet);
+        let prose_words: Vec<&str> = prose_plain.trim_matches('…').split_whitespace().collect();
+        assert_eq!(
+            prose_words.len(),
+            24,
+            "long-query page excerpt must match 24-token snippet budget: {prose_plain}"
+        );
+        assert!(highlighted_snippet_html(&prose_hit.snippet).contains("<mark>needle</mark>"));
     }
 
     #[tokio::test]
